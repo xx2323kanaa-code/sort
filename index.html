@@ -2,29 +2,34 @@
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
-<title>EGG CSS Tester + Log</title>
+<title>EGG / COIN / KEY CSS Tester (CSV Enhanced)</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <style>
   body { font-family:sans-serif; background:#111; color:#eee; margin:0; padding:10px; }
   video, canvas { width:100%; max-width:360px; }
-  button { margin:4px 0; padding:8px; font-size:14px; }
+  button { margin:4px 0; padding:10px; font-size:14px; width:100%; }
   pre { background:#222; padding:8px; font-size:12px; }
+  #labelStatus { margin:6px 0; font-weight:bold; }
+  details { margin-top:10px; background:#1a1a1a; padding:6px; border-radius:4px; }
+  summary { cursor:pointer; font-weight:bold; }
 </style>
 </head>
 <body>
 
-<h3>EGG 判定テスター（ログ付き）</h3>
+<h3>EGG / COIN / KEY 判定テスター（CSV強化版）</h3>
 
 <video id="video" autoplay playsinline></video>
-<button id="capture">静止画を撮る</button>
+<button id="capture">📷 静止画を撮る</button>
 <canvas id="canvas"></canvas>
 
-<div>
-  <button id="labelEgg">これは EGG</button>
-  <button id="labelNotEgg">これは NOT EGG</button>
-</div>
+<div id="labelStatus">未ラベル</div>
 
-<h4>現在の判定</h4>
+<button id="labelEgg">🥚 EGG</button>
+<button id="labelCoin">🪙 COIN</button>
+<button id="labelKey">🔑 KEY</button>
+<button id="labelOther">❌ OTHER</button>
+
+<h4>自動判定</h4>
 <div id="result">---</div>
 
 <h4>特徴量</h4>
@@ -33,21 +38,33 @@
 <h4>しきい値提案</h4>
 <pre id="suggestion">データ不足</pre>
 
+<details>
+  <summary>📁 CSV 書き出し</summary>
+  <div id="csvInfo">ログ件数: 0</div>
+  <button id="exportCSV">⬇️ CSV をダウンロード</button>
+</details>
+
 <script>
 const video = document.getElementById('video');
 const canvas = document.getElementById('canvas');
 const ctx = canvas.getContext('2d');
+
 const resultDiv = document.getElementById('result');
 const metricsPre = document.getElementById('metrics');
 const suggestionPre = document.getElementById('suggestion');
+const labelStatus = document.getElementById('labelStatus');
+const csvInfo = document.getElementById('csvInfo');
 
 let lastMetrics = null;
+let lastAutoLabel = null;
 let logs = [];
 
+// ===== カメラ =====
 navigator.mediaDevices.getUserMedia({
   video: { facingMode:"environment" }
 }).then(stream => video.srcObject = stream);
 
+// ===== RGB → HSV =====
 function rgb2hsv(r,g,b){
   r/=255; g/=255; b/=255;
   const max=Math.max(r,g,b), min=Math.min(r,g,b);
@@ -62,6 +79,7 @@ function rgb2hsv(r,g,b){
   return [h, max===0?0:d/max, max];
 }
 
+// ===== エッジ密度 =====
 function edgeDensity(gray,w,h){
   let e=0;
   for(let y=1;y<h-1;y++){
@@ -81,26 +99,38 @@ const std  = a => {
   return Math.sqrt(a.reduce((x,y)=>x+(y-m)**2,0)/a.length);
 };
 
+// ===== しきい値提案 =====
 function updateSuggestion(){
-  const eggs = logs.filter(l=>l.label==="EGG");
-  if(eggs.length<3){ suggestionPre.textContent="EGGが3件以上必要"; return; }
+  const eggs = logs.filter(l=>l.human_label==="EGG");
+  const coins = logs.filter(l=>l.human_label==="COIN");
+  const keys = logs.filter(l=>l.human_label==="KEY");
 
-  const keys = ["stdS","stdV","edge"];
-  let text="EGG側データからの安全域（max値）\n";
-
-  keys.forEach(k=>{
-    const vals = eggs.map(e=>e[k]);
-    text += `${k} < ${(Math.max(...vals)*1.1).toFixed(3)}\n`;
-  });
-  suggestionPre.textContent = text;
+  let text = "";
+  if(eggs.length>=3){
+    text += "【EGG】\n";
+    text += `edge < ${(Math.max(...eggs.map(e=>e.edge))*1.1).toFixed(3)}\n`;
+    text += `stdV < ${(Math.max(...eggs.map(e=>e.stdV))*1.1).toFixed(3)}\n`;
+    text += `stdS < ${(Math.max(...eggs.map(e=>e.stdS))*1.1).toFixed(3)}\n\n`;
+  }
+  if(coins.length>=3){
+    text += "【COIN】\n";
+    text += `edge > ${(Math.min(...coins.map(c=>c.edge))*0.9).toFixed(3)}\n\n`;
+  }
+  if(keys.length>=3){
+    text += "【KEY】\n";
+    text += `edge > ${(Math.min(...keys.map(k=>k.edge))*0.9).toFixed(3)}\n`;
+  }
+  suggestionPre.textContent = text || "データ不足";
 }
 
+// ===== 撮影 =====
 document.getElementById('capture').onclick = ()=>{
   const w=video.videoWidth, h=video.videoHeight;
   canvas.width=w; canvas.height=h;
   ctx.drawImage(video,0,0,w,h);
-  const img=ctx.getImageData(0,0,w,h).data;
+  labelStatus.textContent = "未ラベル";
 
+  const img=ctx.getImageData(0,0,w,h).data;
   let S=[],V=[],G=[];
   for(let i=0;i<img.length;i+=4){
     const [_,s,v]=rgb2hsv(img[i],img[i+1],img[i+2]);
@@ -108,33 +138,72 @@ document.getElementById('capture').onclick = ()=>{
     G.push(0.299*img[i]+0.587*img[i+1]+0.114*img[i+2]);
   }
 
-  lastMetrics={
-    meanS:mean(S), stdS:std(S),
-    meanV:mean(V), stdV:std(V),
-    edge:edgeDensity(G,w,h)
-  };
+  lastMetrics={ stdS:std(S), stdV:std(V), edge:edgeDensity(G,w,h) };
 
-  const isEGG =
-    lastMetrics.stdS<0.1 &&
-    lastMetrics.stdV<0.15 &&
-    lastMetrics.edge<0.08;
+  const autoEGG = lastMetrics.edge<0.08 && lastMetrics.stdV<0.15;
+  const autoKEY = lastMetrics.edge>0.20;
+  const autoCOIN = lastMetrics.edge>0.12;
 
-  resultDiv.textContent = isEGG ? "EGG" : "NOT EGG";
+  lastAutoLabel =
+    autoEGG ? "EGG" :
+    autoKEY ? "KEY" :
+    autoCOIN ? "COIN" :
+    "OTHER";
+
+  resultDiv.textContent = lastAutoLabel;
 
   metricsPre.textContent =
 `std(S): ${lastMetrics.stdS.toFixed(3)}
 std(V): ${lastMetrics.stdV.toFixed(3)}
-edgeDensity: ${lastMetrics.edge.toFixed(3)}`;
+edgeDensity: ${lastMetrics.edge.toFixed(3)}
+`;
 };
 
+// ===== ログ保存 =====
 function addLog(label){
-  if(!lastMetrics) return;
-  logs.push({label,...lastMetrics});
+  if(!lastMetrics){ alert("先に撮影してください"); return; }
+  logs.push({
+    timestamp: new Date().toISOString(),
+    human_label: label,
+    auto_label: lastAutoLabel,
+    ...lastMetrics
+  });
+  labelStatus.textContent = `保存：${label}`;
+  csvInfo.textContent = `ログ件数: ${logs.length}`;
   updateSuggestion();
 }
 
 document.getElementById('labelEgg').onclick = ()=>addLog("EGG");
-document.getElementById('labelNotEgg').onclick = ()=>addLog("NOT");
+document.getElementById('labelCoin').onclick = ()=>addLog("COIN");
+document.getElementById('labelKey').onclick = ()=>addLog("KEY");
+document.getElementById('labelOther').onclick = ()=>addLog("OTHER");
+
+// ===== CSV 出力 =====
+document.getElementById('exportCSV').onclick = ()=>{
+  if(logs.length===0){ alert("ログがありません"); return; }
+
+  const now = new Date();
+  const ts = now.toISOString().replace(/[:T]/g,"-").slice(0,19);
+
+  let csv = "timestamp,human_label,auto_label,stdS,stdV,edge\n";
+  csv += logs.map(l =>
+    `${l.timestamp},${l.human_label},${l.auto_label},${l.stdS},${l.stdV},${l.edge}`
+  ).join("\n");
+
+  csv += "\n\n# suggestion\n" +
+         suggestionPre.textContent
+           .split("\n")
+           .map(l=>"# "+l)
+           .join("\n");
+
+  const blob = new Blob([csv], {type:"text/csv"});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `egg_coin_key_log_${ts}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+};
 </script>
 
 </body>
